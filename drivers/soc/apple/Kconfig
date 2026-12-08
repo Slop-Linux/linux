@@ -52,7 +52,10 @@ config RUST_APPLE_RTKIT
 	bool "Rust abstractions for Apple RTKit"
 	depends on PM
 	depends on RUST
-	select APPLE_RTKIT
+	help
+	  The abstractions call apple-rtkit only from generic code, so the
+	  modules that use them can take RTKit from an out-of-tree apple-rtkit
+	  with APPLE_RTKIT=n.
 
 endmenu
 

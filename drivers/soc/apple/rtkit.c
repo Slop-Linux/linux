@@ -21,8 +21,8 @@ enum {
 	APPLE_RTKIT_EP_SYSLOG = 2,
 	APPLE_RTKIT_EP_DEBUG = 3,
 	APPLE_RTKIT_EP_IOREPORT = 4,
-	/* RTBuddyCoreAnalyticsEndpoint (RTBuddy::createEndpoint K:b6ef600, table K:b6efb40) */
-	APPLE_RTKIT_EP_COREANALYTICS = 7,
+	/* Advertised by newer firmware and required to complete RTKit boot. */
+	APPLE_RTKIT_EP_UNKNOWN7 = 7,
 	APPLE_RTKIT_EP_OSLOG = 8,
 	APPLE_RTKIT_EP_TRACEKIT = 0xa,
 };
@@ -76,19 +76,7 @@ enum {
 
 #define APPLE_RTKIT_SYSLOG_TYPE GENMASK_ULL(59, 52)
 
-/*
- * RTBuddyCoreAnalyticsEndpoint::_messageHandler (K:b6e8dd8): the type is bits
- * 55:54. 0 asks for a buffer (bits 53:52 the size unit, as the common buffer
- * request), 1 is the reply. 2 is an event: bits 31:0 its offset in the buffer
- * (_handleEvent K:b6e9128 decodes the dictionary there for CoreAnalytics),
- * answered with type 3 and the event's bits 47:32 (K:b6e8e70..b6e8eac).
- */
-#define APPLE_RTKIT_COREANALYTICS_TYPE GENMASK_ULL(55, 54)
-#define APPLE_RTKIT_COREANALYTICS_BUFFER_REQUEST 0
-#define APPLE_RTKIT_COREANALYTICS_BUFFER_REPLY 5
-#define APPLE_RTKIT_COREANALYTICS_EVENT 2
-#define APPLE_RTKIT_COREANALYTICS_EVENT_ACK 3
-#define APPLE_RTKIT_COREANALYTICS_EVENT_SEQ GENMASK_ULL(47, 32)
+#define APPLE_RTKIT_SYSTEM7_BUFFER_REPLY 5
 
 #define APPLE_RTKIT_SYSLOG_LOG 5
 
@@ -253,7 +241,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		case APPLE_RTKIT_EP_CRASHLOG:
 		case APPLE_RTKIT_EP_DEBUG:
 		case APPLE_RTKIT_EP_IOREPORT:
-		case APPLE_RTKIT_EP_COREANALYTICS:
+		case APPLE_RTKIT_EP_UNKNOWN7:
 		case APPLE_RTKIT_EP_OSLOG:
 		case APPLE_RTKIT_EP_TRACEKIT:
 			dev_dbg(rtk->dev,
@@ -416,8 +404,8 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 					    buffer->iova >> 12);
 		} else {
 			reply = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
-					   ep == APPLE_RTKIT_EP_COREANALYTICS ?
-					   APPLE_RTKIT_COREANALYTICS_BUFFER_REPLY :
+					   ep == APPLE_RTKIT_EP_UNKNOWN7 ?
+					   APPLE_RTKIT_SYSTEM7_BUFFER_REPLY :
 					   APPLE_RTKIT_BUFFER_REQUEST);
 			reply |= FIELD_PREP(APPLE_RTKIT_BUFFER_REQUEST_SIZE,
 					    buffer->size >> 12);
@@ -538,22 +526,17 @@ static void apple_rtkit_ioreport_rx(struct apple_rtkit *rtk, u64 msg)
 	}
 }
 
-static void apple_rtkit_coreanalytics_rx(struct apple_rtkit *rtk, u64 msg)
+static void apple_rtkit_system7_rx(struct apple_rtkit *rtk, u64 msg)
 {
-	switch (FIELD_GET(APPLE_RTKIT_COREANALYTICS_TYPE, msg)) {
-	case APPLE_RTKIT_COREANALYTICS_BUFFER_REQUEST:
-		apple_rtkit_common_rx_get_buffer(rtk, &rtk->coreanalytics_buffer,
-						 APPLE_RTKIT_EP_COREANALYTICS, msg);
-		break;
-	case APPLE_RTKIT_COREANALYTICS_EVENT:
-		/* Linux has no CoreAnalytics consumer: the event is only returned. */
-		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_COREANALYTICS,
-			FIELD_PREP(APPLE_RTKIT_COREANALYTICS_TYPE,
-				   APPLE_RTKIT_COREANALYTICS_EVENT_ACK) |
-			(msg & APPLE_RTKIT_COREANALYTICS_EVENT_SEQ), NULL, false);
+	u8 type = FIELD_GET(APPLE_RTKIT_SYSLOG_TYPE, msg);
+
+	switch (type) {
+	case APPLE_RTKIT_BUFFER_REQUEST:
+		apple_rtkit_common_rx_get_buffer(rtk, &rtk->system7_buffer,
+						 APPLE_RTKIT_EP_UNKNOWN7, msg);
 		break;
 	default:
-		dev_warn(rtk->dev, "RTKit: Unknown CoreAnalytics message: %llx\n",
+		dev_warn(rtk->dev, "RTKit: Unknown system endpoint 7 message: %llx\n",
 			 msg);
 	}
 }
@@ -707,8 +690,8 @@ static void apple_rtkit_rx_work(struct work_struct *work)
 	case APPLE_RTKIT_EP_IOREPORT:
 		apple_rtkit_ioreport_rx(rtk, rtk_work->msg);
 		break;
-	case APPLE_RTKIT_EP_COREANALYTICS:
-		apple_rtkit_coreanalytics_rx(rtk, rtk_work->msg);
+	case APPLE_RTKIT_EP_UNKNOWN7:
+		apple_rtkit_system7_rx(rtk, rtk_work->msg);
 		break;
 	case APPLE_RTKIT_EP_OSLOG:
 		apple_rtkit_oslog_rx(rtk, rtk_work->msg);
@@ -1021,7 +1004,7 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 	flush_workqueue(rtk->wq);
 
 	apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->coreanalytics_buffer);
+	apple_rtkit_free_buffer(rtk, &rtk->system7_buffer);
 	apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
 	apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
 	apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
@@ -1495,7 +1478,7 @@ void apple_rtkit_free(struct apple_rtkit *rtk)
 	destroy_workqueue(rtk->wq);
 
 	apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->coreanalytics_buffer);
+	apple_rtkit_free_buffer(rtk, &rtk->system7_buffer);
 	apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
 	apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
 	apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
